@@ -41,18 +41,22 @@ fn text(x: i32, y: i32, value: &str) -> String {
     format!("BT /F1 12 Tf {x} {y} Td ({value}) Tj ET\n")
 }
 
-fn cell(rows: (usize, usize), cols: (usize, usize), text: &str) -> Cell {
-    Cell {
-        rows,
-        cols,
-        text: text.into(),
-    }
+/// 儲存格的列範圍、欄範圍與文字
+type Layout = ((usize, usize), (usize, usize), String);
+
+fn cell(rows: (usize, usize), cols: (usize, usize), text: &str) -> Layout {
+    (rows, cols, text.into())
 }
 
-fn only_table(content: &str) -> Vec<Cell> {
-    let (mut tables, _) = extract(pdf(content)).unwrap();
-    assert_eq!(tables.len(), 1);
-    tables.remove(0).cells
+fn layout(sheet: &PageSheet) -> Vec<Layout> {
+    let cells = sheet.cells.iter();
+    cells.map(|c| (c.rows, c.cols, c.text())).collect()
+}
+
+fn only_sheet(content: &str) -> Vec<Layout> {
+    let (sheets, _) = extract(pdf(content)).unwrap();
+    assert_eq!(sheets.len(), 1);
+    layout(&sheets[0])
 }
 
 /// 2 欄 3 列：第一列跨欄，第一欄第 2、3 列跨列
@@ -66,7 +70,7 @@ fn merged_cells() {
         + &text(160, 300, "A 1")
         + &text(160, 270, "00123");
     assert_eq!(
-        only_table(&content),
+        only_sheet(&content),
         [
             cell((0, 0), (0, 1), "Title"),
             cell((1, 2), (0, 0), "Left"),
@@ -82,9 +86,79 @@ fn open_sides() {
     let lines = "50 350 m 350 350 l S 50 320 m 350 320 l S 200 350 m 200 320 l S\n";
     let content = lines.to_string() + &text(60, 330, "L") + &text(210, 330, "R");
     assert_eq!(
-        only_table(&content),
+        only_sheet(&content),
         [cell((0, 0), (0, 0), "L"), cell((0, 0), (1, 1), "R")]
     );
+}
+
+/// 同一頁的多張表格放在同一個工作表，中間空一列
+#[test]
+fn tables_on_one_page_share_a_sheet() {
+    let lines = "50 350 200 -60 re S 50 320 m 250 320 l S 150 350 m 150 290 l S\n\
+                 50 200 200 -30 re S 150 200 m 150 170 l S\n";
+    let content = lines.to_string()
+        + &text(60, 330, "A")
+        + &text(160, 330, "B")
+        + &text(60, 300, "1")
+        + &text(160, 300, "2")
+        + &text(60, 180, "C")
+        + &text(160, 180, "3");
+    let (sheets, _) = extract(pdf(&content)).unwrap();
+    assert_eq!(sheets.len(), 1);
+    assert_eq!(
+        layout(&sheets[0]),
+        [
+            cell((0, 0), (0, 0), "A"),
+            cell((0, 0), (1, 1), "B"),
+            cell((1, 1), (0, 0), "1"),
+            cell((1, 1), (1, 1), "2"),
+            cell((3, 3), (0, 0), "C"),
+            cell((3, 3), (1, 1), "3"),
+        ]
+    );
+    build_workbook(&sheets).unwrap();
+}
+
+/// 紅框、藍底白字；第二格沒底色，黑字後接紅字，白字改黑字才看得到
+#[test]
+fn keeps_colors() {
+    let content = "0 0 1 rg 50 300 100 50 re f 1 0 0 RG\n\
+        50 350 200 -50 re S 150 350 m 150 300 l S\n\
+        1 g BT /F1 12 Tf 60 320 Td (Head) Tj ET\n\
+        0 g BT /F1 12 Tf 160 330 Td (A) Tj 1 0 0 rg (B) Tj ET\n\
+        1 g BT /F1 12 Tf 160 310 Td (C) Tj ET\n";
+    let (sheets, _) = extract(pdf(content)).unwrap();
+    let [head, body] = &sheets[0].cells[..] else {
+        panic!("應該有兩格");
+    };
+    assert_eq!(head.fill, Some(0x0000FF));
+    assert_eq!(head.runs, [(0xFFFFFF, "Head".to_string())]);
+    for border in [&head.borders, &body.borders] {
+        let sides = [border.top, border.bottom, border.left, border.right];
+        assert_eq!(sides, [Some(0xFF0000); 4]);
+    }
+    assert_eq!(body.fill, None);
+    assert_eq!(
+        body.runs,
+        [
+            (0x000000, "A".to_string()),
+            (0xFF0000, "B\n".to_string()),
+            (0x000000, "C".to_string()),
+        ]
+    );
+    build_workbook(&sheets).unwrap();
+}
+
+/// 裁切範圍外的底色看不到；後畫的白色會蓋住先畫的顏色
+#[test]
+fn hidden_fills_are_ignored() {
+    let content = "q 50 300 100 50 re W n 0 1 0 rg 0 0 400 400 re f Q\n\
+        0 0 1 rg 250 300 100 50 re f 1 g 250 300 100 50 re f 0 g\n\
+        50 350 300 -50 re S 150 350 m 150 300 l S 250 350 m 250 300 l S\n";
+    let content = content.to_string() + &text(60, 320, "A");
+    let (sheets, _) = extract(pdf(&content)).unwrap();
+    let fills: Vec<_> = sheets[0].cells.iter().map(|c| c.fill).collect();
+    assert_eq!(fills, [Some(0x00FF00), None, None]);
 }
 
 /// 中文、格內換行、重複疊字的假粗體
@@ -96,7 +170,7 @@ fn chinese_multiline_and_fake_bold() {
         BT /F1 12 Tf 160 320 Td (11) Tj ET\n\
         BT /F1 12 Tf 160.4 320 Td (11) Tj ET\n";
     assert_eq!(
-        only_table(content),
+        only_sheet(content),
         [cell((0, 0), (0, 0), "姓名\n數"), cell((0, 0), (1, 1), "11")]
     );
 }

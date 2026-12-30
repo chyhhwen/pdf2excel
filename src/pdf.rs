@@ -1,4 +1,4 @@
-//! 從 PDF 頁面取出文字與框線，座標單位為 pt、原點在左上角。
+//! 從 PDF 頁面取出文字、框線與底色，座標單位為 pt、原點在左上角。
 
 use hayro_interpret::font::{self, GlyphRun};
 use hayro_interpret::hayro_cmap::BfString;
@@ -24,12 +24,17 @@ const RADICAL_SUPPLEMENTS: &str = "⺃乚⺅亻⺉刂⺎兀⺏尣⺐尢⺒巳⺓
     ⺺肀⻀卝⻂衤⻃覀⻄西⻅见⻈讠⻉贝⻋车⻎辶⻐钅⻑長⻒镸⻓长⻔门⻙韦⻚页⻛风⻜飞⻠饣\
     ⻢马⻥鱼⻦鸟⻧卤⻪黾⻮齿⻯竜⻲亀⻳龟";
 
+/// 0xRRGGBB
+pub type Rgb = u32;
+pub const BLACK: Rgb = 0x000000;
+
 /// 水平線或垂直線。水平線的 `pos` 是 y、`start..end` 是 x 範圍；垂直線相反。
 #[derive(Clone, Copy, Debug)]
 pub struct Line {
     pub pos: f64,
     pub start: f64,
     pub end: f64,
+    pub color: Rgb,
 }
 
 #[derive(Clone, Debug)]
@@ -40,6 +45,7 @@ pub struct Glyph {
     /// 字的垂直中心
     pub y: f64,
     pub size: f64,
+    pub color: Rgb,
 }
 
 #[derive(Default)]
@@ -47,6 +53,10 @@ pub struct PageContent {
     pub horizontal: Vec<Line>,
     pub vertical: Vec<Line>,
     pub glyphs: Vec<Glyph>,
+    /// 底色，後畫的蓋住先畫的
+    pub fills: Vec<(Rect, Rgb)>,
+    /// 目前生效的裁切範圍，每層都已和外層取交集
+    clips: Vec<Rect>,
 }
 
 pub fn read_page<'a>(page: &'a Page<'a>, cache: &'a InterpreterCache<'a>) -> PageContent {
@@ -61,25 +71,27 @@ pub fn read_page<'a>(page: &'a Page<'a>, cache: &'a InterpreterCache<'a>) -> Pag
 }
 
 impl PageContent {
-    fn add_line(&mut self, a: Point, b: Point) {
+    fn add_line(&mut self, a: Point, b: Point, color: Rgb) {
         let r = Rect::from_points(a, b);
         if r.height() <= 1.0 && r.width() > r.height() {
             self.horizontal.push(Line {
                 pos: r.center().y,
                 start: r.x0,
                 end: r.x1,
+                color,
             });
         } else if r.width() <= 1.0 && r.height() > r.width() {
             self.vertical.push(Line {
                 pos: r.center().x,
                 start: r.y0,
                 end: r.y1,
+                color,
             });
         }
     }
 
     /// 很多軟體用細長的填色矩形畫框線
-    fn add_filled(&mut self, path: &BezPath) {
+    fn add_filled(&mut self, path: &BezPath, color: Rgb) {
         for sub in path
             .elements()
             .chunk_by(|_, next| !matches!(next, PathEl::MoveTo(_)))
@@ -90,9 +102,37 @@ impl PageContent {
                 continue;
             }
             if r.width() > r.height() {
-                self.add_line(Point::new(r.x0, c.y), Point::new(r.x1, c.y));
+                self.add_line(Point::new(r.x0, c.y), Point::new(r.x1, c.y), color);
             } else {
-                self.add_line(Point::new(c.x, r.y0), Point::new(c.x, r.y1));
+                self.add_line(Point::new(c.x, r.y0), Point::new(c.x, r.y1), color);
+            }
+        }
+    }
+
+    /// 記下當底色用的矩形，白色也要記，因為會蓋住下面的顏色
+    fn add_background(&mut self, path: &BezPath, color: Rgb) {
+        let rects: Vec<Rect> = path
+            .elements()
+            .chunk_by(|_, next| !matches!(next, PathEl::MoveTo(_)))
+            .filter_map(|sub| {
+                let r = sub.bounding_box();
+                let is_rect = sub.area().abs() >= r.area() * 0.95;
+                (is_rect && r.width().min(r.height()) > MAX_LINE_WIDTH).then_some(r)
+            })
+            .collect();
+        // 用內外兩個矩形畫成的空心框不是底色
+        if let [a, b] = rects[..]
+            && a.contains(b.center())
+            && b.contains(a.center())
+        {
+            return;
+        }
+        for mut rect in rects {
+            if let Some(clip) = self.clips.last() {
+                rect = rect.intersect(*clip);
+            }
+            if rect.area() > 0.0 {
+                self.fills.push((rect, color));
             }
         }
     }
@@ -113,39 +153,51 @@ fn restore_radical(c: char) -> char {
     .unwrap_or(c)
 }
 
-/// 白色或全透明的線使用者看不到，不當框線
-fn is_visible(paint: &Paint<'_>) -> bool {
-    match paint {
-        Paint::Color(color) => {
-            let [r, g, b, a] = color.to_rgba().to_rgba8();
-            a > 0 && r.min(g).min(b) < 250
-        }
-        Paint::Pattern(_) => true,
-    }
+/// 換算成印在白紙上看到的顏色；全透明回傳 `None`，圖樣無法換算，當成黑色。
+fn visible_color(paint: &Paint<'_>) -> Option<Rgb> {
+    let Paint::Color(color) = paint else {
+        return Some(BLACK);
+    };
+    let [r, g, b, a] = color.to_rgba().to_rgba8().map(u32::from);
+    let on_white = |c: u32| (c * a + 255 * (255 - a) + 127) / 255;
+    (a > 0).then(|| on_white(r) << 16 | on_white(g) << 8 | on_white(b))
+}
+
+pub fn is_white(color: Rgb) -> bool {
+    color.to_be_bytes()[1..].iter().all(|&c| c >= 250)
 }
 
 impl<'a> Device<'a> for PageContent {
     fn draw_path(&mut self, path: &BezPath, props: DrawProps<'a>, mode: &DrawMode) {
-        if !is_visible(&props.paint) {
+        let Some(color) = visible_color(&props.paint) else {
+            return;
+        };
+        let path = props.transform * path;
+        let is_fill = matches!(mode, DrawMode::Fill(_) | DrawMode::FillAndStroke(..));
+        if is_fill && matches!(props.paint, Paint::Color(_)) {
+            self.add_background(&path, color);
+        }
+        // 白色的線使用者看不到，不當框線
+        if is_white(color) {
             return;
         }
-        let path = props.transform * path;
         if let DrawMode::Stroke(stroke) | DrawMode::FillAndStroke(_, stroke) = mode {
             let scale = props.transform.determinant().abs().sqrt();
             if f64::from(stroke.line_width) * scale <= MAX_LINE_WIDTH {
                 for segment in path.segments() {
                     if let PathSeg::Line(line) = segment {
-                        self.add_line(line.p0, line.p1);
+                        self.add_line(line.p0, line.p1, color);
                     }
                 }
             }
         }
-        if let DrawMode::Fill(_) | DrawMode::FillAndStroke(..) = mode {
-            self.add_filled(&path);
+        if is_fill {
+            self.add_filled(&path, color);
         }
     }
 
     fn draw_glyph_run(&mut self, run: &GlyphRun<'_, 'a>, props: DrawProps<'a>, _: &DrawMode) {
+        let color = visible_color(&props.paint).unwrap_or(BLACK);
         for glyph in run.glyphs() {
             let text = match glyph.as_unicode() {
                 Some(BfString::Char(c)) => restore_radical(c).to_string(),
@@ -167,12 +219,19 @@ impl<'a> Device<'a> for PageContent {
                 right: origin.x.max(end.x),
                 y: (transform * Point::new(advance / 2.0, 300.0)).y,
                 size: (transform * Point::new(0.0, 1000.0)).distance(origin),
+                color,
             });
         }
     }
 
-    fn push_clip_path(&mut self, _: &ClipPath) {}
-    fn pop_clip(&mut self) {}
+    fn push_clip_path(&mut self, clip: &ClipPath) {
+        let bounds = clip.path.bounding_box();
+        let clip = self.clips.last().map_or(bounds, |c| c.intersect(bounds));
+        self.clips.push(clip);
+    }
+    fn pop_clip(&mut self) {
+        self.clips.pop();
+    }
     fn push_transparency_group(
         &mut self,
         _: f32,
