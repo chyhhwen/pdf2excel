@@ -141,8 +141,8 @@ fn show_job(ui: &mut egui::Ui, path: &std::path::Path, result: Option<&ConvertRe
         }
         Some(Ok(summary)) => {
             ui.label(format!(
-                "完成：{} 個工作表 → {}",
-                summary.sheets,
+                "完成：{} 張表格 → {}",
+                summary.tables,
                 name(&summary.output)
             ));
             if !summary.pages_without_table.is_empty() {
