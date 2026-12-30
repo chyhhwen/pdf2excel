@@ -32,7 +32,3 @@ cargo build --release
 ```
 
 產出在 `target/release/pdf2excel.exe`。
-
-## 上架 Microsoft Store
-
-見 [msix/README.md](msix/README.md)。
