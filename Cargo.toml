@@ -7,8 +7,10 @@ authors = ["chyhhwen"]
 [dependencies]
 eframe = "0.38"
 hayro-interpret = "0.10"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 rfd = "0.18"
 rust_xlsxwriter = "0.107"
+skrifa = "0.50"
 
 [build-dependencies]
 winresource = { version = "0.1", default-features = false }

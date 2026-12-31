@@ -1,7 +1,10 @@
 // 不要跳出主控台視窗
 #![windows_subsystem = "windows"]
 
+mod canvas;
 mod convert;
+mod image_lines;
+mod layout;
 mod pdf;
 mod table;
 
@@ -111,7 +114,7 @@ impl eframe::App for App {
             {
                 paths.into_iter().for_each(|path| self.add(path));
             }
-            ui.label("Excel 會存在 PDF 旁邊，不會覆蓋舊檔。只支援有框線的表格，不支援掃描檔。");
+            ui.label("Excel 會存在 PDF 旁邊，不會覆蓋舊檔。不支援掃描檔。");
             ui.separator();
             egui::ScrollArea::vertical()
                 .auto_shrink(false)
@@ -140,12 +143,12 @@ fn show_job(ui: &mut egui::Ui, path: &std::path::Path, result: Option<&ConvertRe
             ui.colored_label(ui.visuals().error_fg_color, format!("失敗：{message}"));
         }
         Some(Ok(summary)) => {
-            ui.label(format!(
-                "完成：{} 張表格 → {}",
-                summary.tables,
-                name(&summary.output)
-            ));
-            if !summary.pages_without_table.is_empty() {
+            let tables = match summary.tables {
+                0 => "沒有框線表格，只照原版面輸出".into(),
+                count => format!("{count} 張表格"),
+            };
+            ui.label(format!("完成：{tables} → {}", name(&summary.output)));
+            if summary.tables > 0 && !summary.pages_without_table.is_empty() {
                 let pages: Vec<_> = summary
                     .pages_without_table
                     .iter()

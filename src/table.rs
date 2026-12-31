@@ -6,6 +6,8 @@ use crate::pdf::{BLACK, Glyph, Line, PageContent, Rgb, is_white};
 
 /// 線與線相距在此範圍內視為相接或同一條（pt）
 const TOLERANCE: f64 = 3.0;
+/// 圖片裡的雙線外框會被認成好幾條線，相距在此範圍內視為同一條（pt）
+const IMAGE_TOLERANCE: f64 = 5.0;
 /// 合併後仍比這短的線不是框線（pt）
 const MIN_LINE_LENGTH: f64 = 5.0;
 
@@ -21,37 +23,91 @@ pub struct Cell {
     pub borders: Borders,
 }
 
-/// 四邊框線的顏色，沒有線的邊為 `None`
-#[derive(Debug)]
+/// 四邊的框線，沒有線的邊為 `None`
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Borders {
-    pub top: Option<Rgb>,
-    pub bottom: Option<Rgb>,
-    pub left: Option<Rgb>,
-    pub right: Option<Rgb>,
+    pub top: Option<Border>,
+    pub bottom: Option<Border>,
+    pub left: Option<Border>,
+    pub right: Option<Border>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Border {
+    pub color: Rgb,
+    pub width: f64,
 }
 
 impl Cell {
     pub fn text(&self) -> String {
         self.runs.iter().map(|(_, text)| text.as_str()).collect()
     }
+
+    pub fn is_merged(&self) -> bool {
+        self.rows.0 < self.rows.1 || self.cols.0 < self.cols.1
+    }
+}
+
+/// 一張表格與它在頁面上的位置
+pub struct Table {
+    /// 欄與列的邊界，比欄數、列數多一個
+    pub xs: Vec<f64>,
+    pub ys: Vec<f64>,
+    pub cells: Vec<Cell>,
+}
+
+impl Table {
+    pub fn bounds(&self) -> Rect {
+        let (cols, rows) = (self.xs.len() - 1, self.ys.len() - 1);
+        Rect::new(self.xs[0], self.ys[0], self.xs[cols], self.ys[rows])
+    }
+
+    pub fn area(&self, cell: &Cell) -> Rect {
+        Rect::new(
+            self.xs[cell.cols.0],
+            self.ys[cell.rows.0],
+            self.xs[cell.cols.1 + 1],
+            self.ys[cell.rows.1 + 1],
+        )
+    }
+
+    /// 這個位置在第幾個儲存格
+    pub fn cell_at(&self, point: Point) -> Option<usize> {
+        let mut cells = self.cells.iter();
+        cells.position(|cell| self.area(cell).contains(point))
+    }
+
+    /// 圖片中的這條線是否為表格的框線
+    pub fn has_border(&self, line: Rect) -> bool {
+        let center = line.center();
+        let (positions, pos) = if line.width() > line.height() {
+            (&self.ys, center.y)
+        } else {
+            (&self.xs, center.x)
+        };
+        let reach = self
+            .bounds()
+            .inflate(IMAGE_TOLERANCE * 2.0, IMAGE_TOLERANCE * 2.0);
+        reach.contains_rect(line) && positions.iter().any(|p| (p - pos).abs() <= IMAGE_TOLERANCE)
+    }
 }
 
 /// 依閱讀順序（上到下、左到右）回傳頁面上的表格。
-pub fn find_tables(page: &PageContent) -> Vec<Vec<Cell>> {
+pub fn find_tables(page: &PageContent) -> Vec<Table> {
     let horizontal = merge_lines(&page.horizontal);
     let vertical = merge_lines(&page.vertical);
 
     let mut tables: Vec<_> = connected_groups(&horizontal, &vertical)
         .into_iter()
         .filter_map(|(h, v)| {
-            let cells = build_cells(&h, &v, page);
-            let has_text = cells.iter().any(|c| !c.runs.is_empty());
-            (cells.len() > 1 && has_text)
-                .then(|| (min_of(&h, |l| l.pos), min_of(&v, |l| l.pos), cells))
+            let table = build_table(&h, &v, page);
+            let has_text = table.cells.iter().any(|c| !c.runs.is_empty());
+            (table.cells.len() > 1 && has_text)
+                .then(|| (min_of(&h, |l| l.pos), min_of(&v, |l| l.pos), table))
         })
         .collect();
     tables.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)));
-    tables.into_iter().map(|(_, _, cells)| cells).collect()
+    tables.into_iter().map(|(_, _, table)| table).collect()
 }
 
 fn min_of(lines: &[Line], key: fn(&Line) -> f64) -> f64 {
@@ -63,7 +119,7 @@ fn max_of(lines: &[Line], key: fn(&Line) -> f64) -> f64 {
 }
 
 /// 把同一直線上相接的線段接成一條。
-fn merge_lines(lines: &[Line]) -> Vec<Line> {
+pub fn merge_lines(lines: &[Line]) -> Vec<Line> {
     let mut sorted = lines.to_vec();
     sorted.sort_by(|a, b| a.pos.total_cmp(&b.pos));
 
@@ -74,6 +130,7 @@ fn merge_lines(lines: &[Line]) -> Vec<Line> {
         for line in &group[1..] {
             if line.start <= current.end + TOLERANCE {
                 current.end = current.end.max(line.end);
+                current.width = current.width.max(line.width);
             } else {
                 merged.push(current);
                 current = *line;
@@ -126,12 +183,12 @@ fn connected_groups(horizontal: &[Line], vertical: &[Line]) -> Vec<(Vec<Line>, V
 }
 
 /// 格線位置。頭尾納入另一方向線段的端點，左右或上下沒封口的表格才不會少一欄或一列。
-fn grid_positions(lines: &[Line], crossing: &[Line]) -> Vec<f64> {
+fn grid_positions(lines: &[Line], crossing: &[Line], tolerance: f64) -> Vec<f64> {
     let mut positions: Vec<f64> = lines.iter().map(|l| l.pos).collect();
     positions.push(min_of(crossing, |l| l.start));
     positions.push(max_of(crossing, |l| l.end));
     positions.sort_by(f64::total_cmp);
-    positions.dedup_by(|b, a| *b - *a <= TOLERANCE);
+    positions.dedup_by(|b, a| *b - *a <= tolerance);
     positions
 }
 
@@ -143,14 +200,20 @@ fn has_border(lines: &[Line], pos: f64, from: f64, to: f64) -> bool {
         .any(|l| l.end.min(to) - l.start.max(from) > (to - from) / 2.0)
 }
 
-/// `pos` 上的 `from..to` 這一段框線的顏色，取重疊最長的線。
-fn border_color(lines: &[Line], pos: f64, from: f64, to: f64) -> Option<Rgb> {
+/// `pos` 上的 `from..to` 這一段的框線，取重疊最長的線，一樣長時取較粗的。
+fn border_at(lines: &[Line], pos: f64, from: f64, to: f64) -> Option<Border> {
     let overlap = |l: &Line| l.end.min(to) - l.start.max(from);
     lines
         .iter()
         .filter(|l| (l.pos - pos).abs() <= TOLERANCE && overlap(l) > 0.0)
-        .max_by(|a, b| overlap(a).total_cmp(&overlap(b)))
-        .map(|l| l.color)
+        .max_by(|a, b| {
+            let by_overlap = overlap(a).total_cmp(&overlap(b));
+            by_overlap.then(a.width.total_cmp(&b.width))
+        })
+        .map(|l| Border {
+            color: l.color,
+            width: l.width,
+        })
 }
 
 /// 在格內均勻取樣，取最多樣本點看到的底色；有些軟體會把一格的底色分成好幾塊畫。
@@ -178,9 +241,14 @@ fn fill_color(fills: &[(Rect, Rgb)], area: Rect) -> Option<Rgb> {
     counts.into_iter().max_by_key(|c| c.1).and_then(|c| c.0)
 }
 
-fn build_cells(horizontal: &[Line], vertical: &[Line], page: &PageContent) -> Vec<Cell> {
-    let xs = grid_positions(vertical, horizontal);
-    let ys = grid_positions(horizontal, vertical);
+fn build_table(horizontal: &[Line], vertical: &[Line], page: &PageContent) -> Table {
+    let tolerance = if page.has_image_borders {
+        IMAGE_TOLERANCE
+    } else {
+        TOLERANCE
+    };
+    let xs = grid_positions(vertical, horizontal, tolerance);
+    let ys = grid_positions(horizontal, vertical, tolerance);
     let (rows, cols) = (ys.len() - 1, xs.len() - 1);
 
     let mut seen = vec![vec![false; cols]; rows];
@@ -218,8 +286,12 @@ fn build_cells(horizontal: &[Line], vertical: &[Line], page: &PageContent) -> Ve
             let mut add = |rows: (usize, usize), cols: (usize, usize)| {
                 let (x0, x1) = (xs[cols.0], xs[cols.1 + 1]);
                 let (y0, y1) = (ys[rows.0], ys[rows.1 + 1]);
-                let fill = fill_color(&page.fills, Rect::new(x0, y0, x1, y1));
-                let mut runs = cell_runs(&page.glyphs, (x0, x1), (y0, y1));
+                let area = Rect::new(x0, y0, x1, y1);
+                let fill = fill_color(&page.fills, area);
+                let mut runs = Vec::new();
+                for line in text_lines(page.glyphs.iter().filter(|g| area.contains(g.center()))) {
+                    add_line_text(&mut runs, &line, false, |g| g.color);
+                }
                 // 白字配白底在 Excel 裡會看不到
                 for (color, _) in &mut runs {
                     if fill.is_none() && is_white(*color) {
@@ -227,10 +299,10 @@ fn build_cells(horizontal: &[Line], vertical: &[Line], page: &PageContent) -> Ve
                     }
                 }
                 let borders = Borders {
-                    top: border_color(&page.horizontal, y0, x0, x1),
-                    bottom: border_color(&page.horizontal, y1, x0, x1),
-                    left: border_color(&page.vertical, x0, y0, y1),
-                    right: border_color(&page.vertical, x1, y0, y1),
+                    top: border_at(&page.horizontal, y0, x0, x1),
+                    bottom: border_at(&page.horizontal, y1, x0, x1),
+                    left: border_at(&page.vertical, x0, y0, y1),
+                    right: border_at(&page.vertical, x1, y0, y1),
                 };
                 cells.push(Cell {
                     rows,
@@ -250,49 +322,61 @@ fn build_cells(horizontal: &[Line], vertical: &[Line], page: &PageContent) -> Ve
             }
         }
     }
-    cells
+    Table { xs, ys, cells }
 }
 
-fn cell_runs(glyphs: &[Glyph], x: (f64, f64), y: (f64, f64)) -> Vec<(Rgb, String)> {
-    let mut inside: Vec<&Glyph> = glyphs
-        .iter()
-        .filter(|g| {
-            let center = (g.left + g.right) / 2.0;
-            center >= x.0 && center < x.1 && g.y >= y.0 && g.y < y.1
+/// 把字由上往下分成一行一行，每行由左往右排。
+pub fn text_lines<'a>(glyphs: impl Iterator<Item = &'a Glyph>) -> Vec<Vec<&'a Glyph>> {
+    let mut glyphs: Vec<&Glyph> = glyphs.collect();
+    glyphs.sort_by(|a, b| a.y.total_cmp(&b.y));
+    glyphs
+        .chunk_by(|a, b| b.y - a.y <= a.size.max(b.size) * 0.4)
+        .map(|line| {
+            let mut sorted: Vec<&Glyph> = Vec::with_capacity(line.len());
+            for glyph in line {
+                // 字距調整會讓下一個字的左緣稍微超前，差一點點時維持畫的順序
+                let limit = glyph.left + glyph.size * 0.05;
+                let previous = sorted.iter().rposition(|g| g.left <= limit);
+                sorted.insert(previous.map_or(0, |i| i + 1), glyph);
+            }
+            sorted
         })
-        .collect();
-    inside.sort_by(|a, b| a.y.total_cmp(&b.y));
-
-    let mut runs = Vec::new();
-    for line in inside.chunk_by_mut(|a, b| b.y - a.y <= a.size.max(b.size) * 0.4) {
-        add_line_text(&mut runs, line);
-    }
-    runs
+        .collect()
 }
 
-/// 接上一段文字，顏色和前一段相同就併在一起。分隔用的空白或換行跟著前一段。
-fn push_text(runs: &mut Vec<(Rgb, String)>, separator: &str, text: &str, color: Rgb) {
-    if let Some((last_color, last)) = runs.last_mut() {
+/// 接上一段文字，外觀和前一段相同就併在一起。分隔用的空白或換行跟著前一段。
+fn push_text<S: PartialEq>(runs: &mut Vec<(S, String)>, separator: &str, text: &str, style: S) {
+    if let Some((last_style, last)) = runs.last_mut() {
         last.push_str(separator);
-        if *last_color == color {
+        if *last_style == style {
             last.push_str(text);
             return;
         }
     }
-    runs.push((color, text.into()));
+    runs.push((style, text.into()));
 }
 
-fn add_line_text(runs: &mut Vec<(Rgb, String)>, line: &mut [&Glyph]) {
-    line.sort_by(|a, b| a.left.total_cmp(&b.left));
-
+/// 把一行字接在 `runs` 後面，`style` 決定哪些字算同一段。
+///
+/// 字和字隔開的地方放一個空白；`keep_gaps` 時依間隔的寬度放多個空白，位置才會和原本一樣。
+pub fn add_line_text<S: PartialEq>(
+    runs: &mut Vec<(S, String)>,
+    line: &[&Glyph],
+    keep_gaps: bool,
+    style: impl Fn(&Glyph) -> S,
+) {
     let mut previous: Option<&Glyph> = None;
-    let mut space = false;
+    let (mut space, mut filler) = (false, false);
     for glyph in line {
-        if glyph.text.trim().is_empty() {
-            space = true;
+        if glyph.is_blank() {
+            if glyph.is_filler {
+                filler = true;
+            } else {
+                space = true;
+            }
             continue;
         }
-        let mut separator = "\n";
+        let mut separator = String::from("\n");
         if let Some(prev) = previous {
             // 有些軟體把同一個字錯開一點重複畫來模擬粗體
             if prev.text == glyph.text && glyph.left - prev.left < glyph.size * 0.1 {
@@ -300,12 +384,23 @@ fn add_line_text(runs: &mut Vec<(Rgb, String)>, line: &mut [&Glyph]) {
             }
             // 中文分散對齊會拉開字距，門檻放寬以免插入多餘空白
             let both_wide = !prev.text.is_ascii() && !glyph.text.is_ascii();
-            let threshold = if both_wide { 1.0 } else { 0.25 };
-            let has_gap = space || glyph.left - prev.right > glyph.size * threshold;
-            separator = if has_gap { " " } else { "" };
+            let threshold = match (filler, both_wide) {
+                (true, _) => 0.1,
+                (false, true) => 1.0,
+                (false, false) => 0.25,
+            };
+            let gap = glyph.left - prev.right;
+            let count = if !space && gap <= glyph.size * threshold {
+                0.0
+            } else if keep_gaps {
+                (gap / (prev.size * prev.font.space_width)).round().max(1.0)
+            } else {
+                1.0
+            };
+            separator = " ".repeat(count as usize);
         }
-        push_text(runs, separator, &glyph.text, glyph.color);
+        push_text(runs, &separator, &glyph.text, style(glyph));
         previous = Some(glyph);
-        space = false;
+        (space, filler) = (false, false);
     }
 }

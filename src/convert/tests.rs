@@ -64,7 +64,7 @@ fn layout(cells: &[Cell]) -> Vec<Layout> {
 }
 
 fn only_table(content: &str) -> Vec<Layout> {
-    let (tables, _) = extract(pdf(&[content])).unwrap();
+    let tables = extract(pdf(&[content])).unwrap().tables;
     assert_eq!(tables.len(), 1);
     layout(&tables[0])
 }
@@ -114,10 +114,12 @@ fn all_tables_share_a_sheet() {
         + &text(60, 180, "C")
         + &text(160, 180, "3");
     let last = "50 350 100 -30 re S 100 350 m 100 320 l S\n".to_string() + &text(60, 330, "D");
-    let (tables, without_table) = extract(pdf(&[&content, "", &last])).unwrap();
-    assert_eq!(tables.len(), 3);
-    assert_eq!(without_table, [2]);
-    let cells = stack_tables(tables);
+    let document = extract(pdf(&[&content, "", &last])).unwrap();
+    assert_eq!(document.tables.len(), 3);
+    assert_eq!(document.pages_without_table, [2]);
+    let numbers: Vec<_> = document.pages.iter().map(|(number, _)| *number).collect();
+    assert_eq!(numbers, [1, 3]);
+    let cells = stack_tables(document.tables);
     assert_eq!(
         layout(&cells),
         [
@@ -131,7 +133,7 @@ fn all_tables_share_a_sheet() {
             cell((3, 3), (1, 1), ""),
         ]
     );
-    build_workbook(&cells).unwrap();
+    build_workbook(&cells, &document.pages).unwrap();
 }
 
 fn table(cells: &[Layout]) -> Vec<Cell> {
@@ -216,6 +218,24 @@ fn other_first_rows_are_kept() {
     assert_eq!(stacked_texts(vec![blank(), blank()]).len(), 8);
 }
 
+/// 跨欄的字有三行、跨兩列的字有四行，Excel 不會自動加高；其餘的列放得下
+#[test]
+fn merged_cells_get_enough_height() {
+    let cells = table(&[
+        cell((0, 0), (0, 1), "1\n2\n3"),
+        cell((1, 1), (0, 0), "1\n2"),
+        cell((1, 1), (1, 1), "1"),
+        cell((2, 3), (0, 0), "1\n2\n3\n4"),
+        cell((2, 2), (1, 1), "1"),
+        cell((3, 3), (1, 1), "1"),
+        cell((4, 5), (0, 0), "1\n2"),
+        cell((4, 4), (1, 1), ""),
+        cell((5, 5), (1, 1), ""),
+    ]);
+    assert_eq!(rows_to_heighten(&cells), [(0, 3.0), (2, 2.0), (3, 2.0)]);
+    build_workbook(&cells, &[]).unwrap();
+}
+
 /// 紅框、藍底白字；第二格沒底色，黑字後接紅字，白字改黑字才看得到
 #[test]
 fn keeps_colors() {
@@ -224,7 +244,7 @@ fn keeps_colors() {
         1 g BT /F1 12 Tf 60 320 Td (Head) Tj ET\n\
         0 g BT /F1 12 Tf 160 330 Td (A) Tj 1 0 0 rg (B) Tj ET\n\
         1 g BT /F1 12 Tf 160 310 Td (C) Tj ET\n";
-    let (tables, _) = extract(pdf(&[content])).unwrap();
+    let tables = extract(pdf(&[content])).unwrap().tables;
     let [head, body] = &tables[0][..] else {
         panic!("應該有兩格");
     };
@@ -232,7 +252,7 @@ fn keeps_colors() {
     assert_eq!(head.runs, [(0xFFFFFF, "Head".to_string())]);
     for border in [&head.borders, &body.borders] {
         let sides = [border.top, border.bottom, border.left, border.right];
-        assert_eq!(sides, [Some(0xFF0000); 4]);
+        assert_eq!(sides.map(|line| line.unwrap().color), [0xFF0000; 4]);
     }
     assert_eq!(body.fill, None);
     assert_eq!(
@@ -243,7 +263,7 @@ fn keeps_colors() {
             (0x000000, "C".to_string()),
         ]
     );
-    build_workbook(&tables[0]).unwrap();
+    build_workbook(&tables[0], &[]).unwrap();
 }
 
 /// 裁切範圍外的底色看不到；後畫的白色會蓋住先畫的顏色
@@ -253,9 +273,156 @@ fn hidden_fills_are_ignored() {
         0 0 1 rg 250 300 100 50 re f 1 g 250 300 100 50 re f 0 g\n\
         50 350 300 -50 re S 150 350 m 150 300 l S 250 350 m 250 300 l S\n";
     let content = content.to_string() + &text(60, 320, "A");
-    let (tables, _) = extract(pdf(&[&content])).unwrap();
+    let tables = extract(pdf(&[&content])).unwrap().tables;
     let fills: Vec<_> = tables[0].iter().map(|c| c.fill).collect();
     assert_eq!(fills, [Some(0x00FF00), None, None]);
+}
+
+/// 框線畫在圖片裡，且被切成上下兩張圖；第一列是灰底，文字是真的文字
+#[test]
+fn borders_inside_images() {
+    // 200x60 的 2x2 表格，外框貼著圖片邊緣，中間的橫線在 y=30、直線在 x=100
+    let strip = |rows: std::ops::Range<usize>| {
+        let mut hex = String::new();
+        for y in rows.clone() {
+            for x in 0..200 {
+                let line = [0, 30, 59].contains(&y) || [0, 100, 199].contains(&x);
+                hex += match line {
+                    true => "00",
+                    false if y < 30 => "C0",
+                    false => "FF",
+                };
+            }
+        }
+        let height = rows.len();
+        format!(
+            "q 200 0 0 {height} 50 {} cm BI /W 200 /H {height} /CS /G /BPC 8 /F /AHx ID {hex}> EI Q\n",
+            350 - rows.end
+        )
+    };
+    // 切在橫線下方 5pt，剩下的一小段直線也要接得起來
+    let content = strip(0..35)
+        + &strip(35..60)
+        + &text(60, 330, "A")
+        + &text(160, 330, "B")
+        + &text(60, 300, "1")
+        + &text(160, 300, "2");
+    assert_eq!(
+        only_table(&content),
+        [
+            cell((0, 0), (0, 0), "A"),
+            cell((0, 0), (1, 1), "B"),
+            cell((1, 1), (0, 0), "1"),
+            cell((1, 1), (1, 1), "2"),
+        ]
+    );
+}
+
+/// 整頁版面中有字的儲存格
+fn page_layout(page: &Sheet) -> Vec<Layout> {
+    let cells = page.cells.iter().filter(|(_, cell)| !cell.runs.is_empty());
+    cells
+        .map(|((row, col), cell)| {
+            let text = cell.runs.iter().map(|(_, text)| text.as_str()).collect();
+            ((*row, cell.last.0), (*col, cell.last.1), text)
+        })
+        .collect()
+}
+
+/// 表格外的字照原位置排；橫跨整張表的格子拆開來放，裡面的數字合併到放得下，框線不能少
+#[test]
+fn page_sheet_keeps_text_outside_tables() {
+    let content = "50 300 300 -60 re S 50 270 m 350 270 l S\n\
+        150 300 m 150 270 l S 250 300 m 250 270 l S\n"
+        .to_string()
+        + &text(60, 340, "Title")
+        + &text(300, 340, "No. 5")
+        + &text(60, 280, "A")
+        + &text(160, 280, "B")
+        + &text(260, 280, "C")
+        + &text(60, 250, "Total")
+        + &text(230, 250, "1,234,567")
+        + &text(60, 200, "Note");
+    let document = extract(pdf(&[&content])).unwrap();
+    let (_, page) = &document.pages[0];
+    assert_eq!(page.xs, [50.0, 150.0, 250.0, 350.0]);
+    assert_eq!(
+        page_layout(page),
+        [
+            cell((0, 0), (0, 0), "Title"),
+            cell((0, 0), (2, 2), "No. 5"),
+            cell((1, 1), (0, 0), "A"),
+            cell((1, 1), (1, 1), "B"),
+            cell((1, 1), (2, 2), "C"),
+            cell((3, 3), (0, 0), "Total"),
+            cell((3, 3), (1, 2), "1,234,567"),
+            cell((5, 5), (0, 0), "Note"),
+        ]
+    );
+    // 縮排讓字對準原本的位置；表格裡的字放不下時縮小，表格外的字則往右延伸
+    let number_label = &page.cells[&(0, 2)];
+    assert_eq!((number_label.indent, number_label.shrink), (5, false));
+    assert!(page.cells[&(1, 0)].shrink);
+    let total = &page.cells[&(3, 1)];
+    assert_eq!((total.horizontal, total.shrink), (Align::End, true));
+    let borders = total.borders;
+    let sides = [borders.top, borders.bottom, borders.left, borders.right];
+    assert_eq!(sides.map(|line| line.is_some()), [false, true, false, true]);
+    // 最後一列原本只有一個字高，在 Excel 裡放不下一行字
+    assert!(page.row_heights[5] > 16.0);
+    build_workbook(&[], &document.pages).unwrap();
+}
+
+/// 跨兩列的字有四行，原本的行距比 Excel 的小，兩列都要加高
+#[test]
+fn page_rows_grow_for_merged_cells() {
+    let content = (0..4).fold(
+        "50 300 200 -50 re S 150 300 m 150 250 l S 150 275 m 250 275 l S\n".to_string()
+            + &text(160, 285, "1")
+            + &text(160, 260, "2"),
+        |content, line| content + &text(60, 290 - line * 12, "Line"),
+    );
+    let document = extract(pdf(&[&content])).unwrap();
+    let (_, page) = &document.pages[0];
+    assert_eq!(page_layout(page)[0].0, (0, 1));
+    assert!(page.row_heights.iter().sum::<f64>() > 65.0);
+}
+
+/// 沒有表格的頁面也要輸出，圖片放在原本的位置
+#[test]
+fn page_without_table_keeps_pictures() {
+    let content = "q 40 0 0 20 300 340 cm BI /W 2 /H 1 /CS /G /BPC 8 /F /AHx ID 0080> EI Q\n";
+    let document = extract(pdf(&[&(content.to_string() + &text(60, 340, "Hello"))])).unwrap();
+    assert!(document.tables.is_empty());
+    let (_, page) = &document.pages[0];
+    let [picture] = &page.pictures[..] else {
+        panic!("應該有一張圖片");
+    };
+    let area = picture.area;
+    assert_eq!(
+        [area.x0, area.y0, area.x1, area.y1].map(f64::round),
+        [300.0, 40.0, 340.0, 60.0]
+    );
+    let workbook = build_workbook(&[], &document.pages).unwrap();
+    let name = b"xl/media/image1.png";
+    assert!(workbook.windows(name.len()).any(|bytes| bytes == name));
+}
+
+/// 疊在字上面的空白不能把字拆開，真正的空白要留著
+#[test]
+fn overlaid_spaces_do_not_split_words() {
+    let content = "50 350 200 -50 re S 150 350 m 150 300 l S\n".to_string()
+        + &text(60, 320, "12345 678")
+        + &text(62, 320, "      ")
+        // 字寬標成實際的兩倍，空白和前後的字看起來重疊
+        + "BT /F2 12 Tf 160 320 Td <0041> Tj 6 0 Td <0020> Tj 6 0 Td <0042> Tj ET\n";
+    assert_eq!(
+        only_table(&content),
+        [
+            cell((0, 0), (0, 0), "12345 678"),
+            cell((0, 0), (1, 1), "A B")
+        ]
+    );
 }
 
 /// 中文、格內換行、重複疊字的假粗體
@@ -275,7 +442,6 @@ fn chinese_multiline_and_fake_bold() {
 #[test]
 fn explains_why_nothing_was_found() {
     let error = |data| extract(data).err().unwrap();
-    assert!(error(pdf(&[&text(60, 330, "no table")])).contains("框線"));
     assert!(error(pdf(&[""])).contains("掃描檔"));
     assert!(error(b"not a pdf".to_vec()).contains("有效"));
 }
