@@ -28,6 +28,10 @@ const MAX_IMAGE_LINE_WIDTH: f64 = 5.0;
 /// 圖片裡比這短的線多半是筆畫，不是框線
 const MIN_IMAGE_LINE_LENGTH: f64 = 10.0;
 
+/// Excel 允許的字級範圍（pt）。只要有一個字超過上限，整個檔案都打不開
+const MIN_FONT_SIZE: f64 = 1.0;
+const MAX_FONT_SIZE: f64 = 409.0;
+
 /// 部首字 U+2F00..=U+2FD5 依序對應的一般漢字
 const KANGXI_RADICALS: &str = "一丨丶丿乙亅二亠人儿入八冂冖冫几凵刀力勹匕匚匸十卜卩厂厶又口囗土士夂夊夕大女子宀\
     寸小尢尸屮山巛工己巾干幺广廴廾弋弓彐彡彳心戈戶手支攴文斗斤方无日曰月木欠止歹殳毋\
@@ -118,7 +122,7 @@ impl Glyph {
     pub fn style(&self) -> TextStyle {
         TextStyle {
             color: self.color,
-            size: (self.size * 2.0).round() / 2.0,
+            size: ((self.size * 2.0).round() / 2.0).clamp(MIN_FONT_SIZE, MAX_FONT_SIZE),
             font: self.font.clone(),
         }
     }

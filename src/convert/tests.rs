@@ -408,6 +408,17 @@ fn page_without_table_keeps_pictures() {
     assert!(workbook.windows(name.len()).any(|bytes| bytes == name));
 }
 
+/// 海報或浮水印的字可能比 Excel 允許的還大，照抄的話整個檔案都打不開
+#[test]
+fn font_size_stays_within_excel_limits() {
+    let content = "BT /F1 600 Tf 10 100 Td (Big) Tj ET\n";
+    let document = extract(pdf(&[content])).unwrap();
+    let (_, page) = &document.pages[0];
+    let runs = page.cells.values().flat_map(|cell| &cell.runs);
+    let largest = runs.map(|(style, _)| style.size).fold(0.0, f64::max);
+    assert_eq!(largest, 409.0);
+}
+
 /// 疊在字上面的空白不能把字拆開，真正的空白要留著
 #[test]
 fn overlaid_spaces_do_not_split_words() {
